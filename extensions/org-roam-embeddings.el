@@ -5,7 +5,7 @@
 ;; Author: Org-roam contributors
 ;; URL: https://github.com/org-roam/org-roam
 ;; Keywords: org-mode, roam, convenience
-;; Package-Requires: ((emacs "26.1") (org-roam "2.3.1"))
+;; Package-Requires: ((emacs "26.1") (org-roam "2.3.1") (llm "0.5.0"))
 ;;
 ;; This file is NOT part of GNU Emacs.
 ;;
@@ -37,6 +37,7 @@
 (require 'org-roam-node)
 (require 'org-roam-mode)
 (require 'json)
+(require 'llm)
 
 ;;; Options
 (defcustom org-roam-embeddings-max-results 20
@@ -59,6 +60,108 @@
   :group 'org-roam
   :type 'boolean)
 
+(defcustom org-roam-embeddings-provider nil
+  "LLM provider for generating embeddings.
+Use `org-roam-embeddings-setup-provider' for interactive configuration,
+or set directly to an llm provider object with embedding capability.
+Example: (make-llm-openai :key \"your-key\" :embedding-model \"text-embedding-3-small\")"
+  :group 'org-roam
+  :type 'sexp)
+
+;;; Provider setup
+(defconst org-roam-embeddings--provider-options
+  '(("OpenAI" . (:require llm-openai
+                          :constructor make-llm-openai
+                          :key-prompt "OpenAI API key: "
+                          :models ("text-embedding-3-small" "text-embedding-3-large" "text-embedding-ada-002")))
+    ("Ollama (local)" . (:require llm-ollama
+                                  :constructor make-llm-ollama
+                                  :models ("nomic-embed-text" "mxbai-embed-large" "all-minilm" "snowflake-arctic-embed")))
+    ("Gemini" . (:require llm-gemini
+                          :constructor make-llm-gemini
+                          :key-prompt "Google AI API key: "
+                          :models ("text-embedding-004" "embedding-001")))
+    ("OpenAI Compatible" . (:require llm-openai
+                                     :constructor make-llm-openai-compatible
+                                     :key-prompt "API key (or leave empty): "
+                                     :url-prompt "API base URL: "
+                                     :models ("text-embedding-3-small"))))
+  "Provider options for interactive setup.")
+
+;;;###autoload
+(defun org-roam-embeddings-setup-provider ()
+  "Interactively configure the LLM provider for embeddings.
+After successful configuration, displays elisp code to add to your init file."
+  (interactive)
+  (let* ((provider-names (mapcar #'car org-roam-embeddings--provider-options))
+         (choice (completing-read "Select embedding provider: " provider-names nil t))
+         (config (cdr (assoc choice org-roam-embeddings--provider-options)))
+         (require-lib (plist-get config :require))
+         (constructor (plist-get config :constructor))
+         (models (plist-get config :models))
+         (key-prompt (plist-get config :key-prompt))
+         (url-prompt (plist-get config :url-prompt))
+         (model (completing-read "Select embedding model: " models nil nil (car models)))
+         (args (list :embedding-model model))
+         (has-key nil)
+         (url-value nil))
+    (require require-lib)
+    (when key-prompt
+      (let ((key (read-passwd key-prompt)))
+        (when (and key (not (string-empty-p key)))
+          (setq args (plist-put args :key key))
+          (setq has-key t))))
+    (when url-prompt
+      (let ((url (read-string url-prompt)))
+        (when (and url (not (string-empty-p url)))
+          (setq args (plist-put args :url url))
+          (setq url-value url))))
+    (setq org-roam-embeddings-provider (apply constructor args))
+    (if (member 'embeddings (llm-capabilities org-roam-embeddings-provider))
+        (org-roam-embeddings--show-init-code require-lib constructor model has-key url-value)
+      (setq org-roam-embeddings-provider nil)
+      (user-error "Selected provider/model does not support embeddings"))))
+
+(defun org-roam-embeddings--show-init-code (require-lib constructor model has-key url-value)
+  "Display init file code in a buffer.
+REQUIRE-LIB is the library to require, CONSTRUCTOR is the provider constructor,
+MODEL is the embedding model, HAS-KEY indicates if a key is needed,
+URL-VALUE is the API URL if applicable."
+  (let ((buf (get-buffer-create "*org-roam-embeddings init*"))
+        (key-code (if has-key
+                      "\n        :key my-api-key  ; TODO: Replace with your key or use auth-source"
+                    ""))
+        (url-code (if url-value
+                      (format "\n        :url %S" url-value)
+                    "")))
+    (with-current-buffer buf
+      (erase-buffer)
+      (emacs-lisp-mode)
+      (insert ";; Add this to your init file to persist the embedding provider configuration.\n")
+      (insert ";; Provider configured and active for this session.\n\n")
+      (insert (format "(require '%s)\n" require-lib))
+      (insert (format "(setq org-roam-embeddings-provider\n      (%s\n        :embedding-model %S%s%s))\n"
+                      constructor model key-code url-code))
+      (when has-key
+        (insert "\n;; For better security, consider using auth-source:\n")
+        (insert ";; 1. Add to ~/.authinfo.gpg:\n")
+        (insert (format ";;    machine %s password YOUR-API-KEY\n"
+                        (pcase constructor
+                          ('make-llm-openai "api.openai.com")
+                          ('make-llm-gemini "generativelanguage.googleapis.com")
+                          ('make-llm-openai-compatible "your-api-host")
+                          (_ "your-api-host"))))
+        (insert ";;\n;; 2. Then use:\n")
+        (insert (format ";;    :key (auth-source-pick-first-password :host %S)\n"
+                        (pcase constructor
+                          ('make-llm-openai "api.openai.com")
+                          ('make-llm-gemini "generativelanguage.googleapis.com")
+                          ('make-llm-openai-compatible "your-api-host")
+                          (_ "your-api-host")))))
+      (goto-char (point-min)))
+    (display-buffer buf)
+    (message "Provider configured. See buffer for init file code.")))
+
 ;;; SQLite vector extension
 (defconst org-roam-embeddings--cosine-function "vec_distance_cosine")
 (defconst org-roam-embeddings--sqlite-vec-install-dir
@@ -73,11 +176,11 @@
 ;;; Schema
 (defconst org-roam-embeddings--table-schemata
   '((embeddings
-     ([(id :primary-key :autoincrement)
+     ([(id integer :primary-key :autoincrement)
        (node-id :not-null)
        (rel-pos :not-null)
        model
-       dims
+       dimensions
        vector
        created-at
        content-hash]
@@ -113,11 +216,22 @@
   (unless (file-exists-p org-roam-embeddings--sqlite-vec-library)
     (user-error "org-roam-embeddings: sqlite-vec not installed"))
   (condition-case err
-      (progn
-        (org-roam-db-query "SELECT load_extension($s1)"
-                           org-roam-embeddings--sqlite-vec-library)
-        (org-roam-db-query
-         (format "SELECT %s('[1.0,0.0]','[0.0,1.0]')" org-roam-embeddings--cosine-function))
+      (let* ((conn (org-roam-db))
+             (use-module (and (boundp 'module-file-suffix) module-file-suffix))
+             (has-enable-fn (fboundp 'sqlite3-enable-load-extension)))
+        ;; For built-in backend, use sqlite-load-extension (Emacs 29.1+)
+        ;; For module backend, use SQL load_extension after enabling it
+        (if (and (not use-module) (fboundp 'sqlite-load-extension))
+            (sqlite-load-extension (oref conn handle)
+                                   org-roam-embeddings--sqlite-vec-library)
+          ;; Module backend: enable load_extension first
+          (when (and use-module has-enable-fn (slot-boundp conn 'handle))
+            (sqlite3-enable-load-extension (oref conn handle) 1))
+          (emacsql conn (format "SELECT load_extension('%s')"
+                                org-roam-embeddings--sqlite-vec-library)))
+        ;; Verify the extension loaded by testing the cosine function
+        (emacsql conn (format "SELECT %s('[1.0,0.0]','[0.0,1.0]')"
+                              org-roam-embeddings--cosine-function))
         t)
     (error
      (org-roam-embeddings--show-error "load sqlite-vec" err)
@@ -339,15 +453,15 @@ Sets up the default loadable library path on success."
   (json-encode vector))
 
 ;;; Inserts
-(cl-defun org-roam-embeddings-insert (&key node-id rel-pos vector model dims created-at content-hash)
+(cl-defun org-roam-embeddings-insert (&key node-id rel-pos vector model dimensions created-at content-hash)
   "Insert an embedding row into the database."
   (org-roam-embeddings--ensure-db)
   (let* ((vec (org-roam-embeddings--encode-vector vector))
-         (dims (or dims (length vector))))
+         (dimensions (or dimensions (length vector))))
     (org-roam-db-query
      [:insert :into embeddings
-      :values [$s1 $s2 $s3 $s4 $s5 $s6 $s7 $s8]]
-     nil node-id rel-pos model dims vec created-at content-hash)))
+              :values [$s1 $s2 $s3 $s4 $s5 $s6 $s7 $s8]]
+     nil node-id rel-pos model dimensions vec created-at content-hash)))
 
 ;;; Queries
 (defun org-roam-embeddings--similar-rows (node-id)
@@ -368,7 +482,7 @@ Sets up the default loadable library path on success."
                  "AND e2.id != e1.id "
                  same-node-clause " "
                  "AND ((e1.model IS NULL AND e2.model IS NULL) OR e1.model = e2.model) "
-                 "AND ((e1.dims IS NULL AND e2.dims IS NULL) OR e1.dims = e2.dims) "
+                 "AND ((e1.dimensions IS NULL AND e2.dimensions IS NULL) OR e1.dimensions = e2.dimensions) "
                  "AND " org-roam-embeddings--cosine-function " (e1.vector, e2.vector) >= $s2 "
                  "ORDER BY score DESC "
                  "LIMIT $s3")))
@@ -430,6 +544,180 @@ Sets up the default loadable library path on success."
   (setq org-roam-mode-sections
         (remove #'org-roam-embeddings-similar-section org-roam-mode-sections))
   (advice-remove 'org-roam-db-sync #'org-roam-embeddings--ensure-db))
+
+;;; Node content extraction
+(defun org-roam-embeddings--node-content (node)
+  "Extract text content from NODE for embedding.
+Returns the node title followed by the body text."
+  (let* ((file (org-roam-node-file node))
+         (point (org-roam-node-point node))
+         (level (org-roam-node-level node))
+         (title (org-roam-node-title node)))
+    (with-temp-buffer
+      (insert-file-contents file)
+      (goto-char point)
+      (let* ((end (if (= level 0)
+                      (point-max)
+                    (save-excursion
+                      (org-end-of-subtree t t)
+                      (point))))
+             (body (buffer-substring-no-properties point end)))
+        (concat title "\n\n" body)))))
+
+(defun org-roam-embeddings--content-hash (content)
+  "Compute a hash of CONTENT for change detection."
+  (secure-hash 'sha256 content))
+
+;;; Database operations for update
+(defun org-roam-embeddings--get-embedding (node-id)
+  "Get existing embedding row for NODE-ID, or nil if none."
+  (org-roam-embeddings--ensure-db)
+  (car (org-roam-db-query
+        [:select [id content-hash model] :from embeddings
+                 :where (= node-id $s1)
+                 :limit 1]
+        node-id)))
+
+(defun org-roam-embeddings--delete-node-embeddings (node-id)
+  "Delete all embeddings for NODE-ID."
+  (org-roam-embeddings--ensure-db)
+  (org-roam-db-query [:delete :from embeddings :where (= node-id $s1)] node-id))
+
+(defun org-roam-embeddings--model-name ()
+  "Get the model name from the current provider."
+  (when org-roam-embeddings-provider
+    (ignore-errors
+      (llm-name org-roam-embeddings-provider))))
+
+;;; Update command
+;;;###autoload
+(defun org-roam-embeddings-update-node (&optional node)
+  "Update or create embedding for NODE.
+If NODE is nil, use the node at point.
+Ensures the database table exists before operating."
+  (interactive)
+  (unless org-roam-embeddings-provider
+    (if (y-or-n-p "No embedding provider configured. Set up now? ")
+        (call-interactively #'org-roam-embeddings-setup-provider)
+      (user-error "No embedding provider configured")))
+  (unless org-roam-embeddings-provider
+    (user-error "Provider setup cancelled"))
+  (let* ((node (or node (org-roam-node-at-point t)))
+         (node-id (org-roam-node-id node))
+         (content (org-roam-embeddings--node-content node))
+         (content-hash (org-roam-embeddings--content-hash content))
+         (existing (org-roam-embeddings--get-embedding node-id))
+         (model-name (org-roam-embeddings--model-name)))
+    (if (and existing
+             (equal (nth 1 existing) content-hash)
+             (equal (nth 2 existing) model-name))
+        (message "Embedding for '%s' is up to date" (org-roam-node-title node))
+      (message "Generating embedding for '%s'..." (org-roam-node-title node))
+      (llm-embedding-async
+       org-roam-embeddings-provider
+       content
+       (lambda (vector)
+         (org-roam-embeddings--delete-node-embeddings node-id)
+         (org-roam-embeddings-insert
+          :node-id node-id
+          :rel-pos 0
+          :vector vector
+          :model model-name
+          :dimensions (length vector)
+          :created-at (format-time-string "%Y-%m-%dT%H:%M:%S")
+          :content-hash content-hash)
+         (message "Embedding for '%s' updated (%d dimensions)"
+                  (org-roam-node-title node) (length vector)))
+       (lambda (err-type err-msg)
+         (let ((buf (get-buffer-create "*org-roam-embeddings errors*")))
+           (with-current-buffer buf
+             (goto-char (point-max))
+             (insert (format "[%s] Failed to generate embedding for '%s': %s - %s\n"
+                             (format-time-string "%Y-%m-%d %H:%M:%S")
+                             (org-roam-node-title node)
+                             err-type err-msg)))
+           (display-buffer buf)))))))
+
+;;; Batch update
+(defvar org-roam-embeddings--update-queue nil
+  "Queue of nodes pending embedding update.")
+
+(defvar org-roam-embeddings--update-stats nil
+  "Plist tracking update statistics: :total :processed :skipped :failed.")
+
+(defun org-roam-embeddings--update-next ()
+  "Process the next node in the update queue."
+  (if (null org-roam-embeddings--update-queue)
+      (let ((total (plist-get org-roam-embeddings--update-stats :total))
+            (processed (plist-get org-roam-embeddings--update-stats :processed))
+            (skipped (plist-get org-roam-embeddings--update-stats :skipped))
+            (failed (plist-get org-roam-embeddings--update-stats :failed)))
+        (message "Embedding update complete: %d processed, %d skipped, %d failed (of %d total)"
+                 processed skipped failed total))
+    (let* ((node (pop org-roam-embeddings--update-queue))
+           (node-id (org-roam-node-id node))
+           (title (org-roam-node-title node))
+           (total (plist-get org-roam-embeddings--update-stats :total))
+           (remaining (1+ (length org-roam-embeddings--update-queue))))
+      (condition-case err
+          (let* ((content (org-roam-embeddings--node-content node))
+                 (content-hash (org-roam-embeddings--content-hash content))
+                 (existing (org-roam-embeddings--get-embedding node-id))
+                 (model-name (org-roam-embeddings--model-name)))
+            (if (and existing
+                     (equal (nth 1 existing) content-hash)
+                     (equal (nth 2 existing) model-name))
+                (progn
+                  (cl-incf (cl-getf org-roam-embeddings--update-stats :skipped))
+                  (message "[%d/%d] Skipped '%s' (up to date)" (- total remaining) total title)
+                  (org-roam-embeddings--update-next))
+              (message "[%d/%d] Generating embedding for '%s'..." (- total remaining) total title)
+              (llm-embedding-async
+               org-roam-embeddings-provider
+               content
+               (lambda (vector)
+                 (org-roam-embeddings--delete-node-embeddings node-id)
+                 (org-roam-embeddings-insert
+                  :node-id node-id
+                  :rel-pos 0
+                  :vector vector
+                  :model model-name
+                  :dimensions (length vector)
+                  :created-at (format-time-string "%Y-%m-%dT%H:%M:%S")
+                  :content-hash content-hash)
+                 (cl-incf (cl-getf org-roam-embeddings--update-stats :processed))
+                 (org-roam-embeddings--update-next))
+               (lambda (err-type err-msg)
+                 (message "[%d/%d] Failed '%s': %s - %s" (- total remaining) total title err-type err-msg)
+                 (cl-incf (cl-getf org-roam-embeddings--update-stats :failed))
+                 (org-roam-embeddings--update-next)))))
+        (error
+         (message "[%d/%d] Error processing '%s': %s" (- total remaining) total title (error-message-string err))
+         (cl-incf (cl-getf org-roam-embeddings--update-stats :failed))
+         (org-roam-embeddings--update-next))))))
+
+;;;###autoload
+(defun org-roam-embeddings-update-all ()
+  "Update embeddings for all org-roam nodes.
+Processes nodes sequentially to avoid overwhelming the API.
+Skips nodes whose embeddings are already up to date."
+  (interactive)
+  (unless org-roam-embeddings-provider
+    (if (y-or-n-p "No embedding provider configured. Set up now? ")
+        (call-interactively #'org-roam-embeddings-setup-provider)
+      (user-error "No embedding provider configured")))
+  (unless org-roam-embeddings-provider
+    (user-error "Provider setup cancelled"))
+  (org-roam-embeddings--ensure-db)
+  (let ((nodes (org-roam-node-list)))
+    (if (null nodes)
+        (message "No org-roam nodes found")
+      (when (y-or-n-p (format "Update embeddings for %d nodes? " (length nodes)))
+        (setq org-roam-embeddings--update-queue nodes)
+        (setq org-roam-embeddings--update-stats
+              (list :total (length nodes) :processed 0 :skipped 0 :failed 0))
+        (message "Starting embedding update for %d nodes..." (length nodes))
+        (org-roam-embeddings--update-next)))))
 
 (provide 'org-roam-embeddings)
 ;;; org-roam-embeddings.el ends here
