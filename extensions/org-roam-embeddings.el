@@ -217,18 +217,26 @@ URL-VALUE is the API URL if applicable."
     (user-error "org-roam-embeddings: sqlite-vec not installed"))
   (condition-case err
       (let* ((conn (org-roam-db))
-             (use-module (and (boundp 'module-file-suffix) module-file-suffix))
+             (conn-class (eieio-object-class-name conn))
+             (is-builtin (eq conn-class 'emacsql-sqlite-builtin-connection))
+             (is-module (eq conn-class 'emacsql-sqlite-module-connection))
              (has-enable-fn (fboundp 'sqlite3-enable-load-extension)))
         ;; For built-in backend, use sqlite-load-extension (Emacs 29.1+)
         ;; For module backend, use SQL load_extension after enabling it
-        (if (and (not use-module) (fboundp 'sqlite-load-extension))
-            (sqlite-load-extension (oref conn handle)
-                                   org-roam-embeddings--sqlite-vec-library)
-          ;; Module backend: enable load_extension first
-          (when (and use-module has-enable-fn (slot-boundp conn 'handle))
-            (sqlite3-enable-load-extension (oref conn handle) 1))
+        (cond
+         ;; Built-in Emacs SQLite
+         ((and is-builtin (fboundp 'sqlite-load-extension))
+          (sqlite-load-extension (oref conn handle)
+                                 org-roam-embeddings--sqlite-vec-library))
+         ;; External sqlite3 module
+         ((and is-module has-enable-fn (slot-boundp conn 'handle))
+          (sqlite3-enable-load-extension (oref conn handle) 1)
           (emacsql conn (format "SELECT load_extension('%s')"
                                 org-roam-embeddings--sqlite-vec-library)))
+         ;; Fallback to SQL load_extension
+         (t
+          (emacsql conn (format "SELECT load_extension('%s')"
+                                org-roam-embeddings--sqlite-vec-library))))
         ;; Verify the extension loaded by testing the cosine function
         (emacsql conn (format "SELECT %s('[1.0,0.0]','[0.0,1.0]')"
                               org-roam-embeddings--cosine-function))
@@ -449,8 +457,11 @@ Sets up the default loadable library path on success."
 
 ;;; Encoding helpers
 (defun org-roam-embeddings--encode-vector (vector)
-  "Encode VECTOR as a string for database storage."
-  (json-encode vector))
+  "Encode VECTOR as a string for database storage.
+VECTOR can be a list/vector of numbers or an already-encoded JSON string."
+  (if (stringp vector)
+      vector  ; Already a JSON string
+    (json-encode vector)))
 
 ;;; Inserts
 (cl-defun org-roam-embeddings-insert (&key node-id rel-pos vector model dimensions created-at content-hash)
@@ -462,6 +473,23 @@ Sets up the default loadable library path on success."
      [:insert :into embeddings
               :values [$s1 $s2 $s3 $s4 $s5 $s6 $s7 $s8]]
      nil node-id rel-pos model dimensions vec created-at content-hash)))
+
+;;;###autoload
+(defun org-roam-embeddings-fix-vectors ()
+  "Fix double-encoded vectors in the database.
+Earlier versions incorrectly stored vectors as '\"[...]\"' instead of '[...]'.
+This function strips the extra quotes."
+  (interactive)
+  (org-roam-embeddings--ensure-db)
+  (let ((broken (org-roam-db-query
+                 "SELECT id FROM embeddings WHERE vector LIKE '\"%'")))
+    (if (null broken)
+        (message "No broken vectors found.")
+      (when (y-or-n-p (format "Found %d vectors with extra quotes. Fix them? "
+                              (length broken)))
+        (org-roam-db-query
+         "UPDATE embeddings SET vector = TRIM(vector, '\"') WHERE vector LIKE '\"%'")
+        (message "Fixed %d vectors." (length broken))))))
 
 ;;; Queries
 (defun org-roam-embeddings--similar-rows (node-id)
@@ -523,6 +551,131 @@ Sets up the default loadable library path on success."
                       (list #'org-roam-embeddings-similar-section)
                       (cl-subseq sections (1+ idx)))
             (append sections (list #'org-roam-embeddings-similar-section))))))
+
+;;;###autoload
+(defun org-roam-embeddings-diagnose-similar (&optional node)
+  "Display similar nodes for NODE in a diagnostic buffer.
+If NODE is nil, use the node at point.
+Shows all similar nodes regardless of `org-roam-embeddings-similarity-min-score'."
+  (interactive)
+  ;; Ensure extension is loaded first
+  (org-roam-embeddings--ensure-extension)
+  (let* ((node (or node (org-roam-node-at-point t)))
+         (node-id (org-roam-node-id node))
+         (node-title (org-roam-node-title node))
+         (buf (get-buffer-create "*org-roam-embeddings similar*"))
+         ;; Override settings for diagnostic - show all matches
+         (org-roam-embeddings-similarity-min-score 0)
+         (org-roam-embeddings-max-results 100)
+         (extension-key (org-roam-embeddings--extension-key))
+         (extension-loaded (gethash extension-key org-roam-embeddings--extension-loaded)))
+    (with-current-buffer buf
+      (let ((inhibit-read-only t))
+        (erase-buffer)
+        (insert (format "Similar Nodes for: %s\n" node-title))
+        (insert (format "Node ID: %s\n" node-id))
+        (insert (make-string 60 ?=) "\n\n")
+        ;; Show extension status
+        (insert (format "sqlite-vec extension loaded: %s\n" (if extension-loaded "yes" "NO")))
+        ;; Show total embeddings count
+        (let ((total-embeddings (caar (org-roam-db-query
+                                       [:select (funcall count *) :from embeddings]))))
+          (insert (format "Total embeddings in database: %d\n" (or total-embeddings 0))))
+        ;; Show model/dimensions breakdown
+        (let ((breakdown (org-roam-db-query
+                          "SELECT model, dimensions, COUNT(*) as count FROM embeddings GROUP BY model, dimensions ORDER BY count DESC")))
+          (insert "\nEmbeddings by model/dimensions:\n")
+          (if (not breakdown)
+              (insert "  (none)\n")
+            (dolist (row breakdown)
+              (pcase-let ((`(,model ,dims ,count) row))
+                (insert (format "  %s (%s dims): %d\n"
+                                (or model "NULL") (or dims "NULL") count)))))
+          (insert "\n"))
+        ;; Check if node has an embedding
+        (let ((embedding (org-roam-embeddings--get-embedding node-id)))
+          (if (not embedding)
+              (insert "No embedding found for this node.\n"
+                      "Run M-x org-roam-embeddings-update-node to generate one.\n")
+            (let* ((emb-id (nth 0 embedding))
+                   (emb-model (nth 2 embedding))
+                   ;; Get dimensions of this embedding
+                   (emb-details (car (org-roam-db-query
+                                      [:select [dimensions model] :from embeddings
+                                               :where (= id $s1)]
+                                      emb-id)))
+                   (emb-dims (nth 0 emb-details))
+                   ;; Count embeddings with same model/dimensions using parameterized query
+                   (compatible-count (caar (org-roam-db-query
+                                            [:select (funcall count *) :from embeddings
+                                                     :where (and (= dimensions $s1)
+                                                                 (= model $s2))]
+                                            emb-dims emb-model))))
+              (insert (format "Embedding: id=%s, model=%s, dimensions=%s\n"
+                              emb-id (or emb-model "unknown") (or emb-dims "unknown")))
+              (insert (format "Compatible embeddings (same model/dims): %d\n\n"
+                              (or compatible-count 0)))
+              ;; Check vector format
+              (insert "Vector format check:\n")
+              (let* ((vec-sample (caar (org-roam-db-query
+                                        [:select vector :from embeddings :where (= id $s1)]
+                                        emb-id)))
+                     (vec-preview (if vec-sample
+                                      (substring vec-sample 0 (min 100 (length vec-sample)))
+                                    "NULL")))
+                (insert (format "  Vector preview: %s...\n" vec-preview))
+                (insert (format "  Vector length: %d chars\n\n" (length (or vec-sample "")))))
+              ;; Simple join test (without cosine)
+              (insert "Simple JOIN test:\n")
+              (condition-case err
+                  (let* ((join-sql (format "SELECT e1.id, e2.id FROM embeddings e1 JOIN embeddings e2 ON e1.id != e2.id WHERE e1.id = %d LIMIT 3" emb-id))
+                         (join-result (org-roam-db-query join-sql)))
+                    (insert (format "  Result: %S\n\n" join-result)))
+                (error
+                 (insert (format "  ERROR: %s\n\n" (error-message-string err)))))
+              ;; Direct cosine test with literal vectors
+              (insert "Cosine function test:\n")
+              (condition-case err
+                  (let* ((cosine-test (org-roam-db-query
+                                       (format "SELECT %s('[1.0,0.0]','[0.0,1.0]')"
+                                               org-roam-embeddings--cosine-function))))
+                    (insert (format "  Literal test: %S\n" cosine-test)))
+                (error
+                 (insert (format "  Literal ERROR: %s\n" (error-message-string err)))))
+              ;; Direct SQL test with actual vectors
+              (insert "\nDirect SQL test with vectors:\n")
+              (condition-case err
+                  (let* ((test-sql (format "SELECT %s(e1.vector, e2.vector) AS score, e2.node_id FROM embeddings e1 JOIN embeddings e2 ON e1.id != e2.id WHERE e1.id = %d LIMIT 3"
+                                           org-roam-embeddings--cosine-function emb-id))
+                         (test-result (org-roam-db-query test-sql)))
+                    (insert (format "  Query: %s\n" test-sql))
+                    (insert (format "  Result: %S\n\n" test-result)))
+                (error
+                 (insert (format "  ERROR: %s\n\n" (error-message-string err))))))
+            ;; Query similar nodes
+            (let ((rows (org-roam-embeddings--similar-rows node-id)))
+              (if (not rows)
+                  (insert "No similar nodes found.\n\n"
+                      (format "Settings:\n  org-roam-embeddings-max-results: %d\n  org-roam-embeddings-similarity-min-score: %s\n  org-roam-embeddings-include-same-node: %s\n"
+                              org-roam-embeddings-max-results
+                              org-roam-embeddings-similarity-min-score
+                              org-roam-embeddings-include-same-node))
+                (insert (format "Found %d similar nodes:\n\n" (length rows)))
+                (let ((rank 1))
+                  (dolist (row rows)
+                    (pcase-let ((`(,score ,emb-id ,tnode-id ,rel-pos ,model) row))
+                      (let* ((t-node (org-roam-populate (org-roam-node-create :id tnode-id)))
+                             (t-title (org-roam-node-title t-node))
+                             (t-file (org-roam-node-file t-node)))
+                        (insert (format "%2d. [%.4f] %s\n" rank score t-title))
+                        (insert (format "    ID: %s\n" tnode-id))
+                        (insert (format "    File: %s\n" (abbreviate-file-name t-file)))
+                        (insert (format "    Embedding: id=%s, rel-pos=%s, model=%s\n\n"
+                                        emb-id rel-pos (or model "unknown")))
+                        (cl-incf rank)))))))))
+        (goto-char (point-min))
+        (special-mode)))
+    (display-buffer buf)))
 
 ;;;###autoload
 (defun org-roam-embeddings-enable ()
