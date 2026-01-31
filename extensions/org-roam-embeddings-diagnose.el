@@ -137,10 +137,9 @@ Shows all similar nodes regardless of `org-roam-embeddings-similarity-min-score'
          (node-title (org-roam-node-title node))
          (buf (get-buffer-create "*org-roam-embeddings similar*"))
          ;; Override settings for diagnostic - show all matches
-         (org-roam-embeddings-similarity-min-score 0)
+         (org-roam-embeddings-similarity-min-score 0.5)
          (org-roam-embeddings-max-results 100)
-         (extension-key (org-roam-embeddings--extension-key))
-         (extension-loaded (gethash extension-key org-roam-embeddings--extension-loaded)))
+         (extension-loaded (org-roam-embeddings--extension-loaded-p)))
     (with-current-buffer buf
       (let ((inhibit-read-only t))
         (erase-buffer)
@@ -215,9 +214,9 @@ Shows all similar nodes regardless of `org-roam-embeddings-similarity-min-score'
                 (error
                  (insert (format "  Literal ERROR: %s\n" (error-message-string err)))))
               ;; Direct SQL test with actual vectors
-              (insert "\nDirect SQL test with vectors:\n")
+              (insert "\nDirect SQL test with vectors (similarity = 1 - distance):\n")
               (condition-case err
-                  (let* ((test-sql (format "SELECT %s(e1.vector, e2.vector) AS score, e2.node_id FROM embeddings e1 JOIN embeddings e2 ON e1.id != e2.id WHERE e1.id = %d LIMIT 3"
+                  (let* ((test-sql (format "SELECT (1 - %s(e1.vector, e2.vector)) AS similarity, e2.node_id FROM embeddings e1 JOIN embeddings e2 ON e1.id != e2.id WHERE e1.id = %d ORDER BY similarity DESC LIMIT 3"
                                            org-roam-embeddings--cosine-function emb-id))
                          (test-result (org-roam-db-query test-sql)))
                     (insert (format "  Query: %s\n" test-sql))

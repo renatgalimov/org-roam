@@ -53,7 +53,7 @@
   :group 'org-roam
   :type 'integer)
 
-(defcustom org-roam-embeddings-similarity-min-score 0.2
+(defcustom org-roam-embeddings-similarity-min-score 0.1
   "Minimum cosine similarity score to include in results."
   :group 'org-roam
   :type 'number)
@@ -268,11 +268,38 @@ Sets up the default loadable library path on success."
 
 ;;; Encoding helpers
 (defun org-roam-embeddings--encode-vector (vector)
-  "Encode VECTOR as a string for database storage.
-VECTOR can be a list/vector of numbers or an already-encoded JSON string."
-  (if (stringp vector)
-      vector  ; Already a JSON string
-    (json-encode vector)))
+  "Encode VECTOR as a JSON string for database storage.
+VECTOR must be a list of numbers.  Signals an error for any other type."
+  (unless (listp vector)
+    (error "org-roam-embeddings--encode-vector: expected list, got %S" (type-of vector)))
+  (unless (cl-every #'numberp vector)
+    (error "org-roam-embeddings--encode-vector: list must contain only numbers"))
+  (json-encode vector))
+
+(defun org-roam-embeddings--normalize-vector (vector)
+  "Convert VECTOR to a list of numbers.
+Accepts: list of numbers, Emacs vector of numbers, or JSON string.
+Returns a list of numbers suitable for `org-roam-embeddings--encode-vector'."
+  (cond
+   ;; Already a list - validate and return
+   ((listp vector)
+    (unless (cl-every #'numberp vector)
+      (error "org-roam-embeddings--normalize-vector: list must contain only numbers"))
+    vector)
+   ;; Emacs vector - convert to list
+   ((vectorp vector)
+    (append vector nil))
+   ;; JSON string - parse it
+   ((stringp vector)
+    (let* ((trimmed (if (string-prefix-p "\"" vector)
+                        (substring vector 1 -1)  ; Remove outer quotes if double-encoded
+                      vector))
+           (parsed (json-parse-string trimmed :array-type 'list)))
+      (unless (and (listp parsed) (cl-every #'numberp parsed))
+        (error "org-roam-embeddings--normalize-vector: parsed JSON is not a list of numbers"))
+      parsed))
+   (t
+    (error "org-roam-embeddings--normalize-vector: unsupported type %S" (type-of vector)))))
 
 ;;; Inserts
 (cl-defun org-roam-embeddings-insert (&key node-id rel-pos vector model dimensions created-at content-hash)
@@ -286,10 +313,12 @@ VECTOR can be a list/vector of numbers or an already-encoded JSON string."
 
 ;;; Queries
 (defun org-roam-embeddings--similar-rows (node-id)
-  "Compute similar embeddings for NODE-ID."
+  "Compute similar embeddings for NODE-ID.
+Returns rows with cosine similarity scores (1.0 = identical, 0.0 = orthogonal).
+Note: vec_distance_cosine returns distance, so we compute 1 - distance for similarity."
   (org-roam-embeddings--ensure-extension)
   (let* ((sql (concat
-               "SELECT " org-roam-embeddings--cosine-function " (source.vector, target.vector) AS score, "
+               "SELECT (1 - " org-roam-embeddings--cosine-function "(source.vector, target.vector)) AS score, "
                "target.id, target.node_id, target.rel_pos, target.model "
                "FROM embeddings source "
                "JOIN embeddings target "
@@ -298,7 +327,7 @@ VECTOR can be a list/vector of numbers or an already-encoded JSON string."
                "AND target.node_id != source.node_id "
                "AND ((source.model IS NULL AND target.model IS NULL) OR source.model = target.model) "
                "AND ((source.dimensions IS NULL AND target.dimensions IS NULL) OR source.dimensions = target.dimensions) "
-               "AND " org-roam-embeddings--cosine-function " (source.vector, target.vector) >= $s2 "
+               "AND (1 - " org-roam-embeddings--cosine-function "(source.vector, target.vector)) >= $s2 "
                "ORDER BY score DESC "
                "LIMIT $s3")))
     (org-roam-db-query
@@ -316,6 +345,7 @@ VECTOR can be a list/vector of numbers or an already-encoded JSON string."
   "Insert similar embeddings section for NODE."
   (let* ((node-id (org-roam-node-id node))
          (rows (org-roam-embeddings--similar-rows node-id)))
+    (message "Rows: %s" rows)
     (when rows
       (magit-insert-section (org-roam-embeddings)
         (magit-insert-heading org-roam-embeddings-section-heading)
@@ -330,14 +360,15 @@ VECTOR can be a list/vector of numbers or an already-encoded JSON string."
 
 (defun org-roam-embeddings--insert-section-after-backlinks ()
   "Insert embeddings section after backlinks in `org-roam-mode-sections'."
-  (let* ((sections org-roam-mode-sections)
-         (idx (cl-position #'org-roam-backlinks-section sections)))
-    (setq org-roam-mode-sections
-          (if idx
-              (append (cl-subseq sections 0 (1+ idx))
-                      (list #'org-roam-embeddings-similar-section)
-                      (cl-subseq sections (1+ idx)))
-            (append sections (list #'org-roam-embeddings-similar-section))))))
+  (unless (memq #'org-roam-embeddings-similar-section org-roam-mode-sections)
+    (let* ((sections org-roam-mode-sections)
+           (idx (cl-position #'org-roam-backlinks-section sections)))
+      (setq org-roam-mode-sections
+            (if idx
+                (append (cl-subseq sections 0 (1+ idx))
+                        (list #'org-roam-embeddings-similar-section)
+                        (cl-subseq sections (1+ idx)))
+              (append sections (list #'org-roam-embeddings-similar-section)))))))
 
 ;;;###autoload
 (defun org-roam-embeddings-enable ()
@@ -345,6 +376,7 @@ VECTOR can be a list/vector of numbers or an already-encoded JSON string."
   (interactive)
   (org-roam-embeddings--ensure-db)
   (org-roam-embeddings--ensure-extension)
+  (org-roam-embeddings--insert-section-after-backlinks)
   (advice-add 'org-roam-db-sync :after #'org-roam-embeddings--ensure-db))
 
 ;;;###autoload
@@ -420,16 +452,17 @@ Returns :skipped if skipped synchronously, :pending if async operation started."
        org-roam-embeddings-provider
        content
        (lambda (vector)
-         (org-roam-embeddings--delete-node-embeddings node-id)
-         (org-roam-embeddings-insert
-          :node-id node-id
-          :rel-pos 0
-          :vector vector
-          :model model-name
-          :dimensions (length vector)
-          :created-at (format-time-string "%Y-%m-%dT%H:%M:%S")
-          :content-hash content-hash)
-         (when on-success (funcall on-success node vector)))
+         (let ((normalized (org-roam-embeddings--normalize-vector vector)))
+           (org-roam-embeddings--delete-node-embeddings node-id)
+           (org-roam-embeddings-insert
+            :node-id node-id
+            :rel-pos 0
+            :vector normalized
+            :model model-name
+            :dimensions (length normalized)
+            :created-at (format-time-string "%Y-%m-%dT%H:%M:%S")
+            :content-hash content-hash)
+           (when on-success (funcall on-success node normalized))))
        (lambda (err-type err-msg)
          (when on-error (funcall on-error node err-type err-msg))))
       :pending)))
