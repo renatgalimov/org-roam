@@ -30,6 +30,10 @@
 ;; a SQLite vector extension. If the extension cannot be loaded, the feature
 ;; refuses to enable.
 ;;
+
+;;; Change Log:
+;;
+
 ;;; Code:
 (require 'cl-lib)
 (require 'org-roam)
@@ -365,6 +369,7 @@ Returns the node title followed by the body text."
       (let* ((end (if (= level 0)
                       (point-max)
                     (save-excursion
+                      (org-mode)
                       (org-end-of-subtree t t)
                       (point))))
              (body (buffer-substring-no-properties point end)))
@@ -514,6 +519,7 @@ Skips nodes whose embeddings are already up to date."
       (user-error "No embedding provider configured")))
   (unless org-roam-embeddings-provider
     (user-error "Provider setup cancelled"))
+  (org-roam-db-sync)
   (let ((nodes (org-roam-node-list)))
     (if (null nodes)
         (message "No org-roam nodes found")
