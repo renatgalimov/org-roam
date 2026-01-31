@@ -162,12 +162,15 @@ MODEL is the embedding model, URL-VALUE is the API URL if applicable."
   '((embeddings-node-id embeddings [node-id])
     (embeddings-model embeddings [model])))
 
-(defvar org-roam-embeddings--extension-loaded (make-hash-table :test #'equal)
-  "Cache of which Org-roam directories have loaded the vector extension.")
-
-(defun org-roam-embeddings--extension-key ()
-  "Return the cache key for the current Org-roam directory."
-  (expand-file-name (file-name-as-directory org-roam-directory)))
+(defun org-roam-embeddings--extension-loaded-p ()
+  "Return non-nil if the vector extension is loaded in the current database."
+  (condition-case nil
+      (progn
+        (org-roam-db-query
+         (format "SELECT %s('[1.0,0.0]','[0.0,1.0]')"
+                 org-roam-embeddings--cosine-function))
+        t)
+    (error nil)))
 
 (defun org-roam-embeddings--show-error (context err)
   "Show ERR from CONTEXT in a dedicated buffer."
@@ -218,11 +221,9 @@ MODEL is the embedding model, URL-VALUE is the API URL if applicable."
      nil)))
 
 (defun org-roam-embeddings--ensure-extension ()
-  "Ensure the SQLite vector extension is loaded once per Org-roam directory."
-  (let ((key (org-roam-embeddings--extension-key)))
-    (unless (gethash key org-roam-embeddings--extension-loaded)
-      (when (org-roam-embeddings--load-extension)
-        (puthash key t org-roam-embeddings--extension-loaded)))))
+  "Ensure the SQLite vector extension is loaded in the current database."
+  (unless (org-roam-embeddings--extension-loaded-p)
+    (org-roam-embeddings--load-extension)))
 
 ;;;###autoload
 (defun org-roam-embeddings-install-sqlite-vec ()
@@ -272,7 +273,6 @@ VECTOR can be a list/vector of numbers or an already-encoded JSON string."
 ;;; Inserts
 (cl-defun org-roam-embeddings-insert (&key node-id rel-pos vector model dimensions created-at content-hash)
   "Insert an embedding row into the database."
-  (org-roam-embeddings--ensure-db)
   (let* ((vec (org-roam-embeddings--encode-vector vector))
          (dimensions (or dimensions (length vector))))
     (org-roam-db-query
@@ -283,26 +283,25 @@ VECTOR can be a list/vector of numbers or an already-encoded JSON string."
 ;;; Queries
 (defun org-roam-embeddings--similar-rows (node-id)
   "Compute similar embeddings for NODE-ID."
-  (when (gethash (org-roam-embeddings--extension-key)
-                 org-roam-embeddings--extension-loaded)
-    (let* ((sql (concat
-                 "SELECT " org-roam-embeddings--cosine-function " (source.vector, target.vector) AS score, "
-                 "target.id, target.node_id, target.rel_pos, target.model "
-                 "FROM embeddings source "
-                 "JOIN embeddings target "
-                 "WHERE source.node_id = $s1 "
-                 "AND target.id != source.id "
-                 "AND target.node_id != source.node_id "
-                 "AND ((source.model IS NULL AND target.model IS NULL) OR source.model = target.model) "
-                 "AND ((source.dimensions IS NULL AND target.dimensions IS NULL) OR source.dimensions = target.dimensions) "
-                 "AND " org-roam-embeddings--cosine-function " (source.vector, target.vector) >= $s2 "
-                 "ORDER BY score DESC "
-                 "LIMIT $s3")))
-      (org-roam-db-query
-       sql
-       node-id
-       org-roam-embeddings-similarity-min-score
-       org-roam-embeddings-max-results))))
+  (org-roam-embeddings--ensure-extension)
+  (let* ((sql (concat
+               "SELECT " org-roam-embeddings--cosine-function " (source.vector, target.vector) AS score, "
+               "target.id, target.node_id, target.rel_pos, target.model "
+               "FROM embeddings source "
+               "JOIN embeddings target "
+               "WHERE source.node_id = $s1 "
+               "AND target.id != source.id "
+               "AND target.node_id != source.node_id "
+               "AND ((source.model IS NULL AND target.model IS NULL) OR source.model = target.model) "
+               "AND ((source.dimensions IS NULL AND target.dimensions IS NULL) OR source.dimensions = target.dimensions) "
+               "AND " org-roam-embeddings--cosine-function " (source.vector, target.vector) >= $s2 "
+               "ORDER BY score DESC "
+               "LIMIT $s3")))
+    (org-roam-db-query
+     sql
+     node-id
+     org-roam-embeddings-similarity-min-score
+     org-roam-embeddings-max-results)))
 
 ;;; Section
 (defun org-roam-embeddings--node-abs-pos (node rel-pos)
@@ -340,14 +339,9 @@ VECTOR can be a list/vector of numbers or an already-encoded JSON string."
 (defun org-roam-embeddings-enable ()
   "Enable Org-roam embeddings integration."
   (interactive)
+  (org-roam-embeddings--ensure-db)
   (org-roam-embeddings--ensure-extension)
-  (if (gethash (org-roam-embeddings--extension-key)
-               org-roam-embeddings--extension-loaded)
-      (progn
-        (org-roam-embeddings--ensure-db)
-        (org-roam-embeddings--insert-section-after-backlinks)
-        (advice-add 'org-roam-db-sync :after #'org-roam-embeddings--ensure-db))
-    (message "org-roam-embeddings: sqlite-vec not available; not enabling")))
+  (advice-add 'org-roam-db-sync :after #'org-roam-embeddings--ensure-db))
 
 ;;;###autoload
 (defun org-roam-embeddings-disable ()
@@ -383,7 +377,6 @@ Returns the node title followed by the body text."
 ;;; Database operations for update
 (defun org-roam-embeddings--get-embedding (node-id)
   "Get existing embedding row for NODE-ID, or nil if none."
-  (org-roam-embeddings--ensure-db)
   (car (org-roam-db-query
         [:select [id content-hash model] :from embeddings
                  :where (= node-id $s1)
@@ -392,7 +385,6 @@ Returns the node title followed by the body text."
 
 (defun org-roam-embeddings--delete-node-embeddings (node-id)
   "Delete all embeddings for NODE-ID."
-  (org-roam-embeddings--ensure-db)
   (org-roam-db-query [:delete :from embeddings :where (= node-id $s1)] node-id))
 
 (defun org-roam-embeddings--model-name ()
@@ -522,7 +514,6 @@ Skips nodes whose embeddings are already up to date."
       (user-error "No embedding provider configured")))
   (unless org-roam-embeddings-provider
     (user-error "Provider setup cancelled"))
-  (org-roam-embeddings--ensure-db)
   (let ((nodes (org-roam-node-list)))
     (if (null nodes)
         (message "No org-roam nodes found")
