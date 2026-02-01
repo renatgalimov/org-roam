@@ -53,7 +53,7 @@
   :group 'org-roam
   :type 'integer)
 
-(defcustom org-roam-embeddings-similarity-min-score 0.1
+(defcustom org-roam-embeddings-similarity-min-score 0.7
   "Minimum cosine similarity score to include in results."
   :group 'org-roam
   :type 'number)
@@ -341,6 +341,27 @@ Note: vec_distance_cosine returns distance, so we compute 1 - distance for simil
   "Return absolute position for NODE at REL-POS."
   (+ (org-roam-node-point node) rel-pos))
 
+(cl-defun org-roam-embeddings--insert-similar-section (&key source-node point similarity)
+  "Insert section for a similar node SOURCE-NODE with SIMILARITY score.
+POINT is the character position in SOURCE-NODE's file."
+  (magit-insert-section section (org-roam-node-section)
+                        (insert (concat (propertize (format "[%.2f] " similarity)
+                                                    'font-lock-face 'org-roam-dim)
+                                        (propertize (org-roam-node-title source-node)
+                                                    'font-lock-face 'org-roam-title)
+                                        (format " (%s)"
+                                                (propertize "Top" 'font-lock-face 'org-roam-olp))))
+                        (magit-insert-heading)
+                        (oset section node source-node)
+                        (magit-insert-section section (org-roam-preview-section)
+                                              (insert (org-roam-fontify-like-in-org-mode
+                                                       (string-trim
+                                                        (org-roam-preview-get-contents (org-roam-node-file source-node) point)))
+                                                      "\n")
+                                              (oset section file (org-roam-node-file source-node))
+                                              (oset section point point)
+                                              (insert ?\n))))
+
 (defun org-roam-embeddings-similar-section (node)
   "Insert similar embeddings section for NODE."
   (let* ((node-id (org-roam-node-id node))
@@ -352,11 +373,11 @@ Note: vec_distance_cosine returns distance, so we compute 1 - distance for simil
         (dolist (row rows)
           (pcase-let ((`(,score ,_tid ,tnode-id ,rel-pos ,_model) row))
             (let ((t-node (org-roam-populate (org-roam-node-create :id tnode-id))))
-              (org-roam-node-insert-section
+              (org-roam-embeddings--insert-similar-section
                :source-node t-node
                :point (org-roam-embeddings--node-abs-pos t-node rel-pos)
-               :properties (list :similarity score)))))
-        (insert ?\n)))))
+               :similarity score)))))
+      (insert ?\n))))
 
 (defun org-roam-embeddings--insert-section-after-backlinks ()
   "Insert embeddings section after backlinks in `org-roam-mode-sections'."
